@@ -689,3 +689,78 @@ TEST(CASGCRoundDefer, OneShardMergesWhenATableChangedWithoutAnyBlobDelta)
     ASSERT_FALSE(runRegularRoundReclaiming(gc).deferred);
     EXPECT_EQ(reduceMetrics().at("shards_pure_carry"), 1u) << "positive control: nothing changed, so the shard is carried";
 }
+
+/// Terminal (`gc_fenced` and clean-release) mount slots whose `LIST` ETag matches the leader's
+/// cached observation skip per-slot GETs on subsequent rounds, and the per-round fold-seal cache
+/// reads the adopted `(generation, attempt)` fold seal at most once per round across both deferred
+/// and folding rounds.
+TEST(CASGCRoundDefer, CachesTerminalMountSlotsAndPerRoundFoldSeal)
+{
+    auto backend = std::make_shared<CountingBackend>();
+    auto store = Pool::open(backend,
+        PoolConfig{.pool_prefix = "p", .server_root_id = "test",
+                   .gc_fold_threshold = 1, .gc_fold_max_defer_rounds = 1});
+    const Layout & layout = store->layout();
+    const RootNamespace ns{"00/idle@cas@"};
+    const ManifestRef r1{.writer_epoch = 1, .build_sequence = 1, .manifest_ordinal = 0xAA};
+    writeBlobBody(*backend, layout, UInt128(1));
+    writeManifestRaw(*backend, layout, ns, r1, {blobEntryFor("a", UInt128(1))});
+    publishCommittedTransition(*backend, layout, ns, "tbl", std::nullopt, r1);
+
+    /// Seed one `gc_fenced` mount slot and one clean-release (`expires_at_ms == 0`) mount slot.
+    {
+        OperationForTest seed_op(*backend);
+        const MountLease fenced_mount{
+            .server_uuid = UInt128(0xDEAD),
+            .writer_epoch = 1,
+            .hostname = "ephemeral-fenced",
+            .pid = 42,
+            .started_at_ms = 1,
+            .seq = 1,
+            .expires_at_ms = 2,
+            .min_active_build_sequence = 0,
+            .gc_fenced = true,
+            .write_attempt_id = UInt128(1)};
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*seed_op).create(layout.mountKey("ephemeral-fenced"), encodeMountLease(fenced_mount), Retry::once())));
+
+        const MountLease released_mount{
+            .server_uuid = UInt128(0xBEEF),
+            .writer_epoch = 1,
+            .hostname = "ephemeral-released",
+            .pid = 43,
+            .started_at_ms = 1,
+            .seq = 2,
+            .expires_at_ms = 0,
+            .min_active_build_sequence = 0,
+            .gc_fenced = false,
+            .write_attempt_id = UInt128(2)};
+        ASSERT_TRUE(std::holds_alternative<Committed>(
+            (*seed_op).create(layout.mountKey("ephemeral-released"), encodeMountLease(released_mount), Retry::once())));
+    }
+
+    Gc gc(store, kGc);
+
+    /// Round 1 (generation 0 -> 1 fold): reads each terminal mount slot once and performs 0 reads of gen-0 fold seal.
+    backend->resetCounts();
+    ASSERT_FALSE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-fenced")), 1u);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-released")), 1u);
+    EXPECT_EQ(backend->getCount(layout.foldSealKey(0, 0)), 0u);
+
+    /// Round 2 (deferred round on generation 1): skips GETs on cached terminal mounts and reads foldSealKey(1, 1) once (down from 2).
+    backend->resetCounts();
+    ASSERT_TRUE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-fenced")), 0u);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-released")), 0u);
+    EXPECT_EQ(backend->getCount(layout.foldSealKey(1, 1)), 1u);
+
+    /// Round 3 (hits gc_fold_max_defer_rounds=1 and folds generation 1 -> 2): skips GETs on cached terminal mounts
+    /// and reads adopted foldSealKey(1, 1) once across rowDecisionDue, listRefPrefix, parent_seal_read, and fold (down from 5).
+    backend->resetCounts();
+    ASSERT_FALSE(gc.runRegularRound().deferred);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-fenced")), 0u);
+    EXPECT_EQ(backend->getCount(layout.mountKey("ephemeral-released")), 0u);
+    EXPECT_EQ(backend->getCount(layout.foldSealKey(1, 1)), 1u);
+}
+

@@ -12,6 +12,7 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefCatalog.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasRefProtocol.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasPool.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/ContentAddressed/Pool/CasServerRoot.h>
 #include <Common/Logger.h>
 #include <atomic>
 #include <exception>
@@ -1171,9 +1172,24 @@ private:
     /// leader (after a steal, or a process restart) starts empty, which only delays fencing an
     /// already-dead mount by one extra round (safe: never fences early).
     MountObservationMap mount_obs;
+    /// Leader-local cache of terminal (`gc_fenced` / clean-release) mount ETags so `computeHeartbeatFloor`
+    /// skips per-slot GETs for unchanged terminal slots.
+    MountTerminalCache mount_terminal_cache;
     /// Srids `computeHeartbeatFloor` already warned about for a lease length different from ours.
     /// In-memory: a new leader names each mismatched holder once more.
     std::set<String> lease_mismatch_warned;
+
+    /// Per-round cache for `readFoldSeal` (cleared on exit of `runRegularRound`) so a single round
+    /// never reads the same immutable `(generation, attempt)` fold seal multiple times.
+    struct RoundFoldSealCache
+    {
+        uint64_t generation = 0;
+        uint64_t attempt = 0;
+        std::optional<CasFoldSeal> seal;
+    };
+    bool round_seal_cache_active_ = false;
+    std::optional<RoundFoldSealCache> round_seal_cache_;
+    uint64_t round_seal_reads_ = 0;
 
     /// Throttle for the orphan sweep's retention rollup. The premise retains on any pass whose epochs are
     /// not closed-and-folded, so an unconditional `LOG_INFO` would repeat the same sentence for as long as
